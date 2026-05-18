@@ -10,6 +10,8 @@ bl_info = {
 
 import bpy
 import bmesh
+import json
+import os
 import random
 from bpy.props import (
     BoolProperty,
@@ -586,6 +588,99 @@ class ATTRPAINT_OT_apply_index(Operator):
         return {'FINISHED'}
 
 
+_MATPACK_MATERIAL_PROPS = frozenset({"roughness", "metallic", "emission"})
+
+
+class ATTRPAINT_OT_add_from_matpack(Operator):
+    bl_idname = "attr_paint.add_from_matpack"
+    bl_label = "Add UV2 Attributes from MatPack"
+    bl_description = (
+        "Read the MatPack settings file and create any UV2 source attributes "
+        "on this mesh as Face / Float attributes"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _is_edit_mesh(context)
+
+    def execute(self, context):
+        mat_pack = getattr(context.scene, 'material_pack', None)
+        if mat_pack is None:
+            self.report({'ERROR'}, "MatPack plugin is not active")
+            return {'CANCELLED'}
+
+        path = bpy.path.abspath(mat_pack.settings_path.strip())
+        if not path or not os.path.isfile(path):
+            self.report({'ERROR'}, f"MatPack settings file not found: {path}")
+            return {'CANCELLED'}
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            self.report({'ERROR'}, f"Could not read settings file: {e}")
+            return {'CANCELLED'}
+
+        uv2 = data.get("uv2", {})
+        mode = uv2.get("mode", "NONE")
+
+        if mode == 'NONE':
+            self.report({'INFO'}, "UV2 mode is None — no attributes to add")
+            return {'CANCELLED'}
+
+        if mode == 'SIMPLE':
+            raw = [uv2.get("source_u", ""), uv2.get("source_v", "")]
+        else:  # GRID
+            raw = [
+                uv2.get("source_u", ""),
+                uv2.get("source_v", ""),
+                uv2.get("source_inner_x", ""),
+                uv2.get("source_inner_y", ""),
+            ]
+
+        # Deduplicate, skip empty strings and material property keywords
+        seen = set()
+        candidates = []
+        for name in raw:
+            name = name.strip()
+            if not name or name.lower() in _MATPACK_MATERIAL_PROPS or name in seen:
+                continue
+            seen.add(name)
+            candidates.append(name)
+
+        if not candidates:
+            self.report({'INFO'}, "No mesh attributes to add (all sources are empty or material properties)")
+            return {'CANCELLED'}
+
+        obj = context.active_object
+        mesh = obj.data
+        created = 0
+        already_existed = 0
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+        for name in candidates:
+            if mesh.attributes.get(name) is not None:
+                already_existed += 1
+                continue
+            try:
+                mesh.attributes.new(name=name, type='FLOAT', domain='FACE')
+                created += 1
+            except RuntimeError as e:
+                bpy.ops.object.mode_set(mode='EDIT')
+                self.report({'ERROR'}, f"Could not create attribute '{name}': {e}")
+                return {'CANCELLED'}
+        bpy.ops.object.mode_set(mode='EDIT')
+
+        parts = []
+        if created:
+            parts.append(f"{created} added")
+        if already_existed:
+            parts.append(f"{already_existed} already existed")
+        self.report({'INFO'}, f"UV2 attributes: {', '.join(parts)}")
+        return {'FINISHED'}
+
+
 # ---------------------------------------------------------------------------
 # Panels
 # ---------------------------------------------------------------------------
@@ -615,6 +710,19 @@ class ATTRPAINT_PT_main(Panel):
         col = row.column(align=True)
         col.operator("attr_paint.add", icon='ADD', text="")
         col.operator("attr_paint.remove", icon='REMOVE', text="")
+
+
+class ATTRPAINT_PT_matpack(Panel):
+    bl_label = "MatPack"
+    bl_idname = "ATTRPAINT_PT_matpack"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Attr Paint"
+    bl_parent_id = "ATTRPAINT_PT_main"
+    bl_options = set()
+
+    def draw(self, context):
+        self.layout.operator("attr_paint.add_from_matpack", icon='IMPORT')
 
 
 class ATTRPAINT_PT_value(Panel):
@@ -728,9 +836,7 @@ class ATTRPAINT_PT_index(Panel):
 # ---------------------------------------------------------------------------
 
 def _on_depsgraph_update(scene, depsgraph):
-    context = bpy.context
-    if _is_edit_mesh(context):
-        _sync_attribute_list(context)
+    _sync_attribute_list(bpy.context)
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +852,9 @@ classes = (
     ATTRPAINT_OT_apply,
     ATTRPAINT_OT_apply_random,
     ATTRPAINT_OT_apply_index,
+    ATTRPAINT_OT_add_from_matpack,
     ATTRPAINT_PT_main,
+    ATTRPAINT_PT_matpack,
     ATTRPAINT_PT_value,
     ATTRPAINT_PT_random,
     ATTRPAINT_PT_index,
